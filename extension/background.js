@@ -39,27 +39,14 @@ function extractBookmarks(nodes, pathStack = [], results = []) {
   return results;
 }
 
-// 插件安装或更新时，自动向所有已有标签页注入 content.js，无需手动刷新页面
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] }, (tabs) => {
-    for (const tab of tabs) {
-      if (tab.id) {
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ['content.js']
-        }).catch(() => {});
-      }
-    }
-  });
-});
-
-// 监听获取书签请求
+// 监听获取书签请求 (仅允许扩展自身的 popup / content script 调用)
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === 'GET_BROWSER_BOOKMARKS') {
-    chrome.bookmarks.getTree((bookmarkTreeNodes) => {
-      const allBookmarks = extractBookmarks(bookmarkTreeNodes);
-      sendResponse({ success: true, bookmarks: allBookmarks });
-    });
-    return true; // 异步响应必须返回 true
-  }
+  if (!request || request.action !== 'GET_BROWSER_BOOKMARKS') return;
+  // 拒绝来自外部网页/其他扩展的请求
+  if (sender && sender.id && sender.id !== chrome.runtime.id) return;
+  chrome.bookmarks.getTree((bookmarkTreeNodes) => {
+    const allBookmarks = extractBookmarks(bookmarkTreeNodes);
+    sendResponse({ success: true, bookmarks: allBookmarks });
+  });
+  return true; // 异步响应必须返回 true
 });

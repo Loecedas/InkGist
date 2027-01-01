@@ -91,7 +91,7 @@ async function runAllTests() {
   })
 
   // 4. OWASP 密码哈希与平滑迁移
-  test('密码哈希：100,000 次 PBKDF2 强哈希生成与校验', () => {
+  test('密码哈希：210,000 次 PBKDF2-SHA512 强哈希生成与校验', () => {
     const pwd = 'StrongPassword123!'
     const { hash, salt } = hashPassword(pwd)
     const verify = verifyPassword(pwd, hash, salt)
@@ -103,7 +103,7 @@ async function runAllTests() {
   })
 
   // 5. 鉴权免登与签名 Token 持久化测试
-  await asyncTest('鉴权引擎：365天防丢失签名 Token 生成与校验', async () => {
+  await asyncTest('鉴权引擎：30天会话 Token 生成与校验', async () => {
     const { createSession, getUserBySession, dbUsers, isRequestSecure, getAuthCookieOptions } = await import('../server/utils/index.ts')
     
     // 注册临时测试用户

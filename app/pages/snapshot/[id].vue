@@ -30,7 +30,7 @@
 
           <!-- 访问原网址 -->
           <a
-            :href="snapshot.url"
+            :href="safeSnapshotUrl"
             target="_blank"
             rel="noopener noreferrer"
             class="header-btn"
@@ -78,7 +78,8 @@
         v-else
         class="snapshot-sandbox-frame"
         :srcdoc="iframeSrcDoc"
-        sandbox="allow-scripts allow-popups allow-forms"
+        sandbox="allow-popups allow-forms"
+        referrerpolicy="no-referrer"
         title="网页原样快照浏览"
       ></iframe>
     </main>
@@ -127,11 +128,36 @@ const showToast = (msg: string) => {
   }, 2500)
 }
 
+const escapeHtmlAttr = (value: string) => {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+const getSafeBaseUrl = (rawUrl: string): string => {
+  try {
+    const parsed = new URL(String(rawUrl || ''))
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    return parsed.href
+  } catch {
+    return ''
+  }
+}
+
+const safeSnapshotUrl = computed(() => {
+  if (!snapshot.value) return '#'
+  const safe = getSafeBaseUrl(snapshot.value.url)
+  return safe || '#'
+})
+
 // 组装无损沙箱 iframe 内容 (100% 呈现原网站所有内容、目录与排布，保证与原网像素级一致)
 const iframeSrcDoc = computed(() => {
   if (!snapshot.value || !snapshot.value.contentHtml) return ''
   let html = snapshot.value.contentHtml
-  const baseUrl = snapshot.value.url
+  const baseUrl = escapeHtmlAttr(getSafeBaseUrl(snapshot.value.url))
 
   // 预清洗 HTML：移除可能残留的临时抓取通知气泡与冲突脚本
   html = html.replace(/<div[^>]*id=["'](?:__inkgist_temp_toast__|inkgist-temp-toast)["'][^>]*>[\s\S]*?<\/div>/gi, '')

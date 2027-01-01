@@ -519,7 +519,6 @@ const handleDocumentClick = (e: MouseEvent | TouchEvent) => {
 
 onMounted(() => {
   updateScreenSize()
-  checkUpdateSilently()
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', updateScreenSize)
     window.addEventListener('pointerdown', handleDocumentClick, { passive: true })

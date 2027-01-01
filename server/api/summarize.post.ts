@@ -1,11 +1,16 @@
 import { defineEventHandler, readBody, createError } from 'h3'
-import { scrapeWebPage, callLlmService, validateAndNormalizeTargetUrl, checkRateLimit, getClientIp } from '../utils'
+import { scrapeWebPage, callLlmService, validateAndNormalizeTargetUrl, checkRateLimit, getClientIp, getAuthenticatedUser } from '../utils'
 
 export default defineEventHandler(async (event) => {
   try {
-    // 0. 防刷限流：每个 IP 每分钟最多发起 60 次 AI 网页速读请求 (满足批量并发总结需求)
+    const user = await getAuthenticatedUser(event)
+    if (!user) {
+      throw createError({ statusCode: 401, statusMessage: '未登录或登录态已失效' })
+    }
+
+    // 0. 防刷限流：每个用户/IP 每分钟最多发起 60 次 AI 网页速读请求 (满足批量并发总结需求)
     const clientIp = getClientIp(event)
-    const rateCheck = checkRateLimit(`sum_${clientIp}`, 60, 60 * 1000)
+    const rateCheck = checkRateLimit(`sum_${user.id}_${clientIp}`, 60, 60 * 1000)
     if (!rateCheck.allowed) {
       throw createError({
         statusCode: 429,

@@ -10,7 +10,18 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
+    env_file:
+      - .env
     environment:
       - NODE_ENV=production
       - PORT=3000
       - HOST=0.0.0.0
+      - DATA_DIR=/app/server/data
+      - APP_SECRET=${APP_SECRET}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - TRUST_PROXY=${TRUST_PROXY:-0}
+    volumes:
+      - inkgist-data:/app/server/data
+
+volumes:
+  inkgist-data:

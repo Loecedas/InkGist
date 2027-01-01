@@ -306,10 +306,18 @@ const formatInlineMd = (textSource: string) => {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
   text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
   text = text.replace(/\*(.+?)\*/g, '<em>$1</em>')
   text = text.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>')
-  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="md-link">$1</a>')
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, (match, label, url) => {
+    // URL 已在上方完成 HTML 实体转义，这里再次校验协议并过滤危险字符
+    if (!/^https?:\/\//i.test(url) || /["'<>\s]/.test(url.replace(/&amp;|&quot;|&#39;|&lt;|&gt;/g, ''))) {
+      return match
+    }
+    return `<a href="${url}" target="_blank" rel="noopener noreferrer" class="md-link">${label}</a>`
+  })
   text = text.replace(/\n/g, '<br/>')
   return text
 }

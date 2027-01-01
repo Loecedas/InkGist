@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
   user_id TEXT NOT NULL,
   title TEXT NOT NULL,
   url TEXT NOT NULL,
+  url_hash TEXT,
   icon TEXT DEFAULT 'bookmark',
   description TEXT DEFAULT '',
   summary TEXT DEFAULT '',
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(user_id);
 CREATE INDEX IF NOT EXISTS idx_bookmarks_url ON bookmarks(user_id, url);
+CREATE INDEX IF NOT EXISTS idx_bookmarks_url_hash ON bookmarks(user_id, url_hash);
 CREATE INDEX IF NOT EXISTS idx_folders_user ON folders(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);

@@ -2,6 +2,19 @@ import { defineEventHandler, readBody, getQuery, createError, getRouterParam } f
 import { dbBookmarks, dbFolders, getAuthenticatedUser } from '../../utils'
 import { randomUUID } from 'crypto'
 
+const MAX_BATCH_BOOKMARKS = 1000
+const MAX_BATCH_FOLDERS = 500
+
+const cleanString = (v: any, maxLen: number, fallback = ''): string => {
+  if (v === null || v === undefined) return fallback
+  return String(v).slice(0, maxLen)
+}
+
+const cleanTags = (v: any): string[] => {
+  if (!Array.isArray(v)) return []
+  return v.filter(t => typeof t === 'string' && t.trim()).slice(0, 50).map(t => String(t).trim().slice(0, 100))
+}
+
 export default defineEventHandler(async (event) => {
   const user = await getAuthenticatedUser(event)
   if (!user) {
@@ -37,24 +50,30 @@ export default defineEventHandler(async (event) => {
     if (method === 'POST') {
       const body = await readBody(event)
       const { id, title, url, icon, description, summary, tags, folder, color, isPinned, isFavorite } = body || {}
-      if (!url || !title) throw createError({ statusCode: 400, statusMessage: '标题和网址不能为空' })
+      if (!url || !title || typeof url !== 'string' || typeof title !== 'string') {
+        throw createError({ statusCode: 400, statusMessage: '标题和网址不能为空' })
+      }
+      const safeUrl = cleanString(url, 4096).trim()
+      const safeTitle = cleanString(title, 500).trim()
+      if (!safeUrl || !safeTitle) throw createError({ statusCode: 400, statusMessage: '标题和网址不能为空' })
+      const safeClientId = typeof id === 'string' && /^[a-zA-Z0-9_\-]{1,128}$/.test(id) ? id : ''
 
-      const existing = await dbBookmarks.findByUserAndUrl(user.id, url, event)
+      const existing = await dbBookmarks.findByUserAndUrl(user.id, safeUrl, event)
       const isUpdate = Boolean(existing)
-      const bookmarkId = existing ? existing.id : (id || 'bm_' + randomUUID())
-      const createdAt = existing ? existing.created_at : (body?.createdAt || new Date().toISOString())
+      const bookmarkId = existing ? existing.id : (safeClientId || 'bm_' + randomUUID())
+      const createdAt = existing ? existing.created_at : (typeof body?.createdAt === 'string' ? cleanString(body.createdAt, 40) : new Date().toISOString())
 
       await dbBookmarks.upsert({
         id: bookmarkId,
         user_id: user.id,
-        title,
-        url,
-        icon: icon || 'bookmark',
-        description: description || '',
-        summary: summary || '',
-        tags: tags || [],
-        folder: folder || (existing ? existing.folder : undefined),
-        color: color || '#0f172a',
+        title: safeTitle,
+        url: safeUrl,
+        icon: cleanString(icon, 500, 'bookmark') || 'bookmark',
+        description: cleanString(description, 5000),
+        summary: cleanString(summary, 50000),
+        tags: cleanTags(tags),
+        folder: cleanString(folder, 100).trim() || (existing ? existing.folder : undefined),
+        color: cleanString(color, 32, '#0f172a') || '#0f172a',
         is_pinned: Boolean(isPinned),
         is_favorite: Boolean(isFavorite),
         created_at: createdAt
@@ -154,7 +173,11 @@ export default defineEventHandler(async (event) => {
       if (!Array.isArray(names)) {
         throw createError({ statusCode: 400, statusMessage: '文件夹列表格式错误' })
       }
-      const cleanNames = names.map((n: any) => typeof n === 'string' ? n.trim() : (n?.name ? String(n.name).trim() : '')).filter(Boolean)
+      const cleanNames = names
+        .slice(0, MAX_BATCH_FOLDERS)
+        .map((n: any) => typeof n === 'string' ? n.trim() : (n?.name ? String(n.name).trim() : ''))
+        .filter(Boolean)
+        .map((n: string) => n.slice(0, 50))
       await dbFolders.reorder(cleanNames, user.id, event)
       return { success: true, message: '分类排序已保存' }
     }
@@ -168,22 +191,34 @@ export default defineEventHandler(async (event) => {
       if (!Array.isArray(items) || items.length === 0) {
         return { success: true, count: 0, message: '没有需要保存的书签' }
       }
+      if (items.length > MAX_BATCH_BOOKMARKS) {
+        throw createError({ statusCode: 413, statusMessage: `单次最多批量导入 ${MAX_BATCH_BOOKMARKS} 条书签` })
+      }
 
-      const rows = items.map((b: any) => ({
-        id: b.id || 'bm_' + randomUUID(),
-        user_id: user.id,
-        title: b.title || b.url,
-        url: b.url,
-        icon: b.icon || 'bookmark',
-        description: b.description || '',
-        summary: b.summary || '',
-        tags: b.tags || [],
-        folder: b.folder || undefined,
-        color: b.color || '#0f172a',
-        is_pinned: Boolean(b.isPinned || b.is_pinned),
-        is_favorite: Boolean(b.isFavorite || b.is_favorite),
-        created_at: b.createdAt || b.created_at || new Date().toISOString()
-      }))
+      const rows = items.map((b: any) => {
+        const safeUrl = cleanString(b?.url, 4096).trim()
+        const safeTitle = cleanString(b?.title, 500).trim() || safeUrl
+        const safeId = typeof b?.id === 'string' && /^[a-zA-Z0-9_\-]{1,128}$/.test(b.id) ? b.id : ''
+        return {
+          id: safeId || 'bm_' + randomUUID(),
+          user_id: user.id,
+          title: safeTitle,
+          url: safeUrl,
+          icon: cleanString(b?.icon, 500, 'bookmark') || 'bookmark',
+          description: cleanString(b?.description, 5000),
+          summary: cleanString(b?.summary, 50000),
+          tags: cleanTags(b?.tags),
+          folder: cleanString(b?.folder, 100).trim() || undefined,
+          color: cleanString(b?.color, 32, '#0f172a') || '#0f172a',
+          is_pinned: Boolean(b?.isPinned || b?.is_pinned),
+          is_favorite: Boolean(b?.isFavorite || b?.is_favorite),
+          created_at: cleanString(b?.createdAt || b?.created_at, 40) || new Date().toISOString()
+        }
+      }).filter((b: any) => b.url)
+
+      if (rows.length === 0) {
+        throw createError({ statusCode: 400, statusMessage: '没有有效的书签网址' })
+      }
 
       const count = await dbBookmarks.batchUpsert(rows, user.id, event)
       return {
@@ -201,6 +236,9 @@ export default defineEventHandler(async (event) => {
       const names = Array.isArray(body) ? body : (body?.folders || [])
       if (!Array.isArray(names) || names.length === 0) {
         return { success: true, count: 0, message: '没有需要创建的分类' }
+      }
+      if (names.length > MAX_BATCH_FOLDERS) {
+        throw createError({ statusCode: 413, statusMessage: `单次最多批量创建 ${MAX_BATCH_FOLDERS} 个分类` })
       }
 
       const now = new Date().toISOString()

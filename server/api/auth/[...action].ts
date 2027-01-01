@@ -3,6 +3,7 @@ import {
   dbUsers,
   hashPassword,
   verifyPassword,
+  dummyPasswordVerify,
   createSession,
   destroySession,
   getAuthenticatedUser,
@@ -11,21 +12,18 @@ import {
   validateUsername,
   getAuthCookieOptions
 } from '../../utils'
-import { randomUUID } from 'crypto'
 
 export default defineEventHandler(async (event) => {
   const action = getRouterParam(event, 'action')
   const method = event.node.req.method
   const clientIp = getClientIp(event)
 
-  // 1. 获取当前登录状态 GET /api/auth/user
+  // 1. 获取当前登录状态 GET /api/auth/user (不向 JS 暴露会话令牌)
   if (action === 'user' && method === 'GET') {
     const user = await getAuthenticatedUser(event)
-    const token = getCookie(event, 'auth_session_token') || getCookie(event, 'auth_client_token')
     return {
       success: true,
-      user: user || null,
-      token: user && token ? token : undefined
+      user: user || null
     }
   }
 
@@ -51,8 +49,20 @@ export default defineEventHandler(async (event) => {
     }
 
     const cleanUsername = userCheck.clean
+
+    // 额外按账号维度限流，防止分布式 IP 爆破单一账号
+    const accountRateCheck = checkRateLimit(`login_account_${cleanUsername.toLowerCase()}`, 10, 15 * 60 * 1000)
+    if (!accountRateCheck.allowed) {
+      throw createError({
+        statusCode: 429,
+        statusMessage: `该账号登录尝试过于频繁，请在 ${Math.ceil(accountRateCheck.resetMs / 1000)} 秒后再试`
+      })
+    }
+
     const user = await dbUsers.findByName(cleanUsername, event)
     if (!user) {
+      // 执行等价哈希计算，避免通过响应时间枚举用户名是否存在
+      dummyPasswordVerify(String(password))
       throw createError({ statusCode: 401, statusMessage: '用户名或密码错误，请检查后重试' })
     }
 
@@ -61,23 +71,23 @@ export default defineEventHandler(async (event) => {
       throw createError({ statusCode: 401, statusMessage: '用户名或密码错误，请检查后重试' })
     }
 
-    // 若旧用户使用旧版 1000 次哈希，在登录成功时自动平滑升级为 100,000 次 OWASP 标准哈希
+    // 若旧用户使用旧版迭代次数，在登录成功时自动平滑升级为 OWASP 标准哈希
     if (needsRehash) {
       const { hash: newHash, salt: newSalt } = hashPassword(String(password))
       await dbUsers.updatePassword(user.id, newHash, newSalt, event)
     }
 
     const token = await createSession(user.id, event)
-    
-    // 双轨 Cookie 持久化：HttpOnly 保护 + 客户端可用，根据真实请求环境智能配置 secure
+
+    // 仅下发 HttpOnly 会话 Cookie，不再下发 JS 可读 Cookie 或在响应体中返回 token
     setCookie(event, 'auth_session_token', token, getAuthCookieOptions(event, true))
-    setCookie(event, 'auth_client_token', token, getAuthCookieOptions(event, false))
+    // 清理历史遗留的非 HttpOnly 客户端 Cookie
+    deleteCookie(event, 'auth_client_token', { path: '/' })
 
     return {
       success: true,
       message: '登录成功',
-      user: { id: user.id, username: user.username, createdAt: user.created_at },
-      token
+      user: { id: user.id, username: user.username, createdAt: user.created_at }
     }
   }
 
@@ -91,11 +101,11 @@ export default defineEventHandler(async (event) => {
 
   // 4. 退出登录 POST /api/auth/logout
   if (action === 'logout' && method === 'POST') {
-    const token = event.node?.req?.headers?.cookie?.match(/auth_session_token=([^;]+)/)?.[1] ||
-      getCookie(event, 'auth_session_token') ||
-      getCookie(event, 'auth_client_token')
+    const token = getCookie(event, 'auth_session_token') ||
+      getCookie(event, 'auth_client_token') ||
+      event.node?.req?.headers?.cookie?.match(/auth_session_token=([^;]+)/)?.[1]
     if (token) await destroySession(token, event)
-    deleteCookie(event, 'auth_session_token', { path: '/' })
+    deleteCookie(event, 'auth_session_token', { path: '/', httpOnly: true, sameSite: 'lax', secure: getAuthCookieOptions(event, true).secure })
     deleteCookie(event, 'auth_client_token', { path: '/' })
     return { success: true, message: '已安全退出登录' }
   }
