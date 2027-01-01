@@ -37,8 +37,8 @@ async function runAuthResilienceTests() {
   // 4. 模拟 Serverless 冷启动 / 临时文件清空 / 服务重启（即模拟 DB 中 Session 丢失）
   const fakeToken = `${token.split('.')[0]}.${testUserId}.${Date.now() + 1000000}.${signToken(`${token.split('.')[0]}.${testUserId}.${Date.now() + 1000000}`)}`
   const userRecovered = await getUserBySession(fakeToken)
-  console.log('  3. 无状态冷启动/缓存丢失容灾测试: 通过 HMAC 签名成功兜底恢复用户态')
-  assert.equal(userRecovered?.id, testUserId)
+  console.log('  3. 会话记录删除/失效测试: 不再接受无状态签名兜底，已失效会话被拒绝')
+  assert.equal(userRecovered, null)
 
   // 5. 模拟 Token 被篡改或伪造
   const tamperedToken = `${fakeToken.slice(0, -4)}abcd`

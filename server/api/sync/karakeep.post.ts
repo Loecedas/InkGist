@@ -1,6 +1,6 @@
 import { defineEventHandler, readBody, createError } from 'h3'
 import { parseBookmarkToKarakeepPayload } from '../../utils/summary-parser'
-import { checkRateLimit, getClientIp, getAuthenticatedUser } from '../../utils'
+import { checkRateLimit, getClientIp, getAuthenticatedUser, validateAndNormalizeTargetUrl, safeFetch } from '../../utils'
 
 // 高危/非 Web 系统端口黑名单 (防止 SSRF 扫描内部基础设施)
 const DANGEROUS_PORTS = new Set([
@@ -8,14 +8,7 @@ const DANGEROUS_PORTS = new Set([
   1433, 1521, 2049, 2375, 2376, 3306, 5432, 5900, 6379, 9200, 11211, 27017
 ])
 
-// 受限元数据主机 (防止云服务器元数据泄露)
-const RESTRICTED_HOSTS = new Set([
-  '169.254.169.254',
-  'metadata.google.internal',
-  '100.100.100.200',
-  '0.0.0.0',
-  '::'
-])
+const MAX_SYNC_BOOKMARKS = 200
 
 function sanitizeAndValidateKarakeepUrl(rawUrl: string): { valid: boolean; normalizedUrl: string; error?: string } {
   let clean = (rawUrl || '').trim()
@@ -48,11 +41,6 @@ function sanitizeAndValidateKarakeepUrl(rawUrl: string): { valid: boolean; norma
     return { valid: false, normalizedUrl: '', error: '仅支持 HTTP 或 HTTPS 协议' }
   }
 
-  const hostname = parsed.hostname.toLowerCase().trim()
-  if (!hostname || RESTRICTED_HOSTS.has(hostname) || hostname.endsWith('.internal')) {
-    return { valid: false, normalizedUrl: '', error: '禁止访问受限的主机或云元数据服务' }
-  }
-
   if (parsed.port) {
     const portNum = parseInt(parsed.port, 10)
     if (DANGEROUS_PORTS.has(portNum)) {
@@ -60,18 +48,21 @@ function sanitizeAndValidateKarakeepUrl(rawUrl: string): { valid: boolean; norma
     }
   }
 
-  let normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname}`
-    .replace(/\/dashboard.*$/i, '')
-    .replace(/\/api.*$/i, '')
-    .replace(/\/+$/, '')
+  const normalized = `${parsed.protocol}//${parsed.host}`
 
   return { valid: true, normalizedUrl: normalized }
 }
 
 export default defineEventHandler(async (event) => {
-  // 1. 请求频率安全限流 (按 IP 限流，防止暴力探针或代理滥用)
+  // 0. 必须登录
+  const user = await getAuthenticatedUser(event)
+  if (!user) {
+    throw createError({ statusCode: 401, statusMessage: '未登录或登录态已失效' })
+  }
+
+  // 1. 请求频率安全限流 (按用户 + IP 限流)
   const clientIp = getClientIp(event)
-  const rateCheck = checkRateLimit(`karakeep_${clientIp}`, 120, 60 * 1000)
+  const rateCheck = checkRateLimit(`karakeep_${user.id}_${clientIp}`, 120, 60 * 1000)
   if (!rateCheck.allowed) {
     throw createError({
       statusCode: 429,
@@ -83,11 +74,17 @@ export default defineEventHandler(async (event) => {
   const { action = 'sync', bookmarks } = body || {}
   const config = useRuntimeConfig(event)
 
-  // 优先取传参，若未传则读取 runtimeConfig 配置 (Nuxt 自动载入 .env)
-  const rawUrl = body?.instanceUrl || config.karakeepInstanceUrl || 'https://cloud.karakeep.app'
-  const rawKey = body?.apiKey || config.karakeepApiKey
+  // 安全规则：
+  // - 客户端自带 API Key 时，才允许使用客户端提供的 instanceUrl（且需通过完整 SSRF/DNS 校验）
+  // - 若使用服务端配置的 KARAKEEP_API_KEY，则实例地址只能来自服务端配置，禁止客户端覆盖，避免 Key 泄露到任意主机
+  const clientKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : ''
+  const configKey = typeof config.karakeepApiKey === 'string' ? config.karakeepApiKey.trim() : ''
+  const rawKey = clientKey || configKey
+  const rawUrl = clientKey
+    ? (body?.instanceUrl || config.karakeepInstanceUrl || 'https://cloud.karakeep.app')
+    : (config.karakeepInstanceUrl || 'https://cloud.karakeep.app')
 
-  if (!rawKey || typeof rawKey !== 'string' || !rawKey.trim()) {
+  if (!rawKey) {
     throw createError({
       statusCode: 400,
       statusMessage: '未检测到有效的 Karakeep API Key，请配置后重试！'
@@ -104,8 +101,17 @@ export default defineEventHandler(async (event) => {
   }
   const normalizedUrl = urlValidation.normalizedUrl
 
+  // 完整公网校验（协议、主机、私网 IP、DNS 解析）
+  const targetCheck = await validateAndNormalizeTargetUrl(normalizedUrl)
+  if (!targetCheck.valid) {
+    throw createError({
+      statusCode: 400,
+      statusMessage: targetCheck.error || '安全拦截：Karakeep 实例地址不被允许'
+    })
+  }
+
   const headers: Record<string, string> = {
-    'Authorization': `Bearer ${rawKey.trim()}`,
+    'Authorization': `Bearer ${rawKey}`,
     'Content-Type': 'application/json',
     'Accept': 'application/json'
   }
@@ -113,8 +119,7 @@ export default defineEventHandler(async (event) => {
   // 2. 测试连接
   if (action === 'test') {
     try {
-      // 尝试访问 /api/v1/lists 或 /api/v1/bookmarks 测试连通性
-      const resp = await fetch(`${normalizedUrl}/api/v1/lists`, {
+      const resp = await safeFetch(`${normalizedUrl}/api/v1/lists`, {
         method: 'GET',
         headers
       })
@@ -151,11 +156,17 @@ export default defineEventHandler(async (event) => {
         statusMessage: '未提供待同步的书签数据'
       })
     }
+    if (bookmarks.length > MAX_SYNC_BOOKMARKS) {
+      throw createError({
+        statusCode: 413,
+        statusMessage: `单次同步书签数量不能超过 ${MAX_SYNC_BOOKMARKS} 条`
+      })
+    }
 
     // 3.1 获取或创建分类 Lists
     const listMap = new Map<string, string>() // folderName -> listId
     try {
-      const listsResp = await fetch(`${normalizedUrl}/api/v1/lists`, { method: 'GET', headers })
+      const listsResp = await safeFetch(`${normalizedUrl}/api/v1/lists`, { method: 'GET', headers })
       if (listsResp.ok) {
         const listsData = await listsResp.json()
         const listsArr = Array.isArray(listsData) ? listsData : (listsData.lists || listsData.items || [])
@@ -170,15 +181,16 @@ export default defineEventHandler(async (event) => {
 
     const neededFolders = new Set<string>()
     for (const bm of bookmarks) {
-      if (bm.folder && bm.folder !== 'all') {
-        neededFolders.add(bm.folder.trim())
+      if (bm?.folder && bm.folder !== 'all') {
+        neededFolders.add(String(bm.folder).trim().slice(0, 200))
       }
     }
 
     for (const folder of neededFolders) {
+      if (!folder) continue
       if (!listMap.has(folder) && !listMap.has(folder.toLowerCase())) {
         try {
-          const createListResp = await fetch(`${normalizedUrl}/api/v1/lists`, {
+          const createListResp = await safeFetch(`${normalizedUrl}/api/v1/lists`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ name: folder })
@@ -214,7 +226,7 @@ export default defineEventHandler(async (event) => {
         if (meta.oneLiner) createPayload.note = meta.oneLiner       // 描述填入一句话概括
         if (meta.coreFeatures) createPayload.summary = meta.coreFeatures // 概括填入核心功能说明
 
-        let createResp = await fetch(`${normalizedUrl}/api/v1/bookmarks`, {
+        let createResp = await safeFetch(`${normalizedUrl}/api/v1/bookmarks`, {
           method: 'POST',
           headers,
           body: JSON.stringify(createPayload)
@@ -222,7 +234,7 @@ export default defineEventHandler(async (event) => {
 
         // 若基础传参出现模式校验错误，进行极简降级重试 (仅传 type 与 url)
         if (!createResp.ok && createResp.status === 400) {
-          createResp = await fetch(`${normalizedUrl}/api/v1/bookmarks`, {
+          createResp = await safeFetch(`${normalizedUrl}/api/v1/bookmarks`, {
             method: 'POST',
             headers,
             body: JSON.stringify({ type: 'link', url: meta.url })
@@ -237,7 +249,7 @@ export default defineEventHandler(async (event) => {
           if (bmId) {
             // 补充更新标题、笔记与概括字段
             try {
-              await fetch(`${normalizedUrl}/api/v1/bookmarks/${bmId}`, {
+              await safeFetch(`${normalizedUrl}/api/v1/bookmarks/${bmId}`, {
                 method: 'PATCH',
                 headers,
                 body: JSON.stringify({
@@ -251,13 +263,13 @@ export default defineEventHandler(async (event) => {
             // 将书签归入对应的 List 分类
             if (matchedListId) {
               try {
-                await fetch(`${normalizedUrl}/api/v1/lists/${matchedListId}/bookmarks/${bmId}`, {
+                await safeFetch(`${normalizedUrl}/api/v1/lists/${matchedListId}/bookmarks/${bmId}`, {
                   method: 'PUT',
                   headers
                 })
               } catch {
                 try {
-                  await fetch(`${normalizedUrl}/api/v1/lists/${matchedListId}/bookmarks/${bmId}`, {
+                  await safeFetch(`${normalizedUrl}/api/v1/lists/${matchedListId}/bookmarks/${bmId}`, {
                     method: 'POST',
                     headers
                   })
@@ -268,7 +280,7 @@ export default defineEventHandler(async (event) => {
             // 补充关联标签
             if (meta.tags && meta.tags.length > 0) {
               try {
-                await fetch(`${normalizedUrl}/api/v1/bookmarks/${bmId}/tags`, {
+                await safeFetch(`${normalizedUrl}/api/v1/bookmarks/${bmId}/tags`, {
                   method: 'POST',
                   headers,
                   body: JSON.stringify({
@@ -287,7 +299,7 @@ export default defineEventHandler(async (event) => {
           errors.push({ title: meta.title, error: errText })
         }
       } catch (e: any) {
-        errors.push({ title: bm.title || bm.url, error: e.message || '网络请求错误' })
+        errors.push({ title: bm?.title || bm?.url || '未知书签', error: e.message || '网络请求错误' })
       }
     }
 

@@ -12,28 +12,23 @@ export interface User {
 }
 
 const STORAGE_KEY_USER = 'auth_cached_user_v1'
-const STORAGE_KEY_TOKEN = 'auth_cached_token_v1'
+const LEGACY_TOKEN_KEY = 'auth_cached_token_v1'
 
 const currentUser = ref<User | null>(null)
 const isAuthChecked = ref(false)
 const isSubmitting = ref(false)
 const authError = ref('')
 
+// 鉴权完全依赖 HttpOnly 会话 Cookie，不再在 localStorage 中保存或通过请求头传递会话令牌
 export const getAuthHeaders = (): Record<string, string> => {
-  if (typeof window === 'undefined') return {}
-  const token = localStorage.getItem(STORAGE_KEY_TOKEN)
-  if (token) {
-    return {
-      Authorization: `Bearer ${token}`,
-      'x-auth-token': token
-    }
-  }
   return {}
 }
 
 const loadFromLocalStorage = () => {
   if (typeof window === 'undefined') return
   try {
+    // 清理历史遗留的客户端可读令牌
+    localStorage.removeItem(LEGACY_TOKEN_KEY)
     const cachedUser = localStorage.getItem(STORAGE_KEY_USER)
     if (cachedUser) {
       currentUser.value = JSON.parse(cachedUser)
@@ -49,21 +44,12 @@ if (typeof window !== 'undefined') {
 
 export const useAuth = () => {
   const sessionCookie = useCookie('auth_session_token', {
-    maxAge: 365 * 24 * 60 * 60,
-    path: '/'
-  })
-  const clientCookie = useCookie('auth_client_token', {
-    maxAge: 365 * 24 * 60 * 60,
+    maxAge: 30 * 24 * 60 * 60,
     path: '/'
   })
 
   const isLoggedIn = computed(() => {
-    if (typeof window !== 'undefined') {
-      const hasLocalUser = !!localStorage.getItem(STORAGE_KEY_USER)
-      const hasLocalToken = !!localStorage.getItem(STORAGE_KEY_TOKEN)
-      return hasLocalUser || hasLocalToken || !!currentUser.value || !!sessionCookie.value || !!clientCookie.value
-    }
-    return !!currentUser.value || !!sessionCookie.value || !!clientCookie.value
+    return !!currentUser.value
   })
 
   const fetchCurrentUser = async () => {
@@ -72,18 +58,12 @@ export const useAuth = () => {
     }
 
     try {
-      const headers = getAuthHeaders()
       const fetcher = import.meta.server ? useRequestFetch() : $fetch
-      const data = await fetcher<{ user: User | null; success?: boolean; token?: string }>('/api/auth/user', {
-        headers
-      })
+      const data = await fetcher<{ user: User | null; success?: boolean }>('/api/auth/user')
       if (data && data.user) {
         currentUser.value = data.user
         if (typeof window !== 'undefined') {
           localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(data.user))
-          if (data.token) {
-            localStorage.setItem(STORAGE_KEY_TOKEN, data.token)
-          }
         }
         return data.user
       } else {
@@ -92,7 +72,7 @@ export const useAuth = () => {
           currentUser.value = null
           if (typeof window !== 'undefined') {
             localStorage.removeItem(STORAGE_KEY_USER)
-            localStorage.removeItem(STORAGE_KEY_TOKEN)
+            localStorage.removeItem(LEGACY_TOKEN_KEY)
           }
         }
         return null
@@ -102,7 +82,7 @@ export const useAuth = () => {
         currentUser.value = null
         if (typeof window !== 'undefined') {
           localStorage.removeItem(STORAGE_KEY_USER)
-          localStorage.removeItem(STORAGE_KEY_TOKEN)
+          localStorage.removeItem(LEGACY_TOKEN_KEY)
         }
       }
       return currentUser.value
@@ -115,7 +95,7 @@ export const useAuth = () => {
     isSubmitting.value = true
     authError.value = ''
     try {
-      const res = await $fetch<{ success: boolean; user: User; token?: string }>('/api/auth/login', {
+      const res = await $fetch<{ success: boolean; user: User }>('/api/auth/login', {
         method: 'POST',
         body: { username, password }
       })
@@ -123,9 +103,7 @@ export const useAuth = () => {
         currentUser.value = res.user
         if (typeof window !== 'undefined') {
           localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(res.user))
-          if (res.token) {
-            localStorage.setItem(STORAGE_KEY_TOKEN, res.token)
-          }
+          localStorage.removeItem(LEGACY_TOKEN_KEY)
         }
         return true
       }
@@ -142,7 +120,7 @@ export const useAuth = () => {
     isSubmitting.value = true
     authError.value = ''
     try {
-      const res = await $fetch<{ success: boolean; user: User; token?: string }>('/api/auth/register', {
+      const res = await $fetch<{ success: boolean; user: User }>('/api/auth/register', {
         method: 'POST',
         body: { username, password }
       })
@@ -150,9 +128,7 @@ export const useAuth = () => {
         currentUser.value = res.user
         if (typeof window !== 'undefined') {
           localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(res.user))
-          if (res.token) {
-            localStorage.setItem(STORAGE_KEY_TOKEN, res.token)
-          }
+          localStorage.removeItem(LEGACY_TOKEN_KEY)
         }
         return true
       }
@@ -167,17 +143,15 @@ export const useAuth = () => {
 
   const logout = async () => {
     try {
-      const headers = getAuthHeaders()
-      await $fetch('/api/auth/logout', { method: 'POST', headers })
+      await $fetch('/api/auth/logout', { method: 'POST' })
     } catch {
       // ignore
     } finally {
       currentUser.value = null
       sessionCookie.value = null
-      clientCookie.value = null
       if (typeof window !== 'undefined') {
         localStorage.removeItem(STORAGE_KEY_USER)
-        localStorage.removeItem(STORAGE_KEY_TOKEN)
+        localStorage.removeItem(LEGACY_TOKEN_KEY)
       }
     }
   }
@@ -594,7 +568,8 @@ export const useBookmarks = () => {
     }
     const newF: BookmarkFolder = { id: 'f_' + Date.now(), name: trimmed }
     folders.value.push(newF)
-    folders.value = [...folders.value]
+    // 自动补齐多级路径的父级文件夹，确保新建 "父/子" 后父目录与子目录都能立即显示
+    folders.value = normalizeFolderList(folders.value, bookmarks.value)
     saveFoldersToStorage()
     if (isLoggedIn.value) {
       try {

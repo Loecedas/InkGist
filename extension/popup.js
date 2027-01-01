@@ -1,5 +1,24 @@
 let allBookmarks = [];
 
+// 记录用户主动打开扩展弹窗的当前站点为受信任的 InkGist origin，供 content script 校验
+try {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const url = tabs && tabs[0] && tabs[0].url;
+    if (!url) return;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      chrome.storage.local.get(['inkgistOrigins'], (data) => {
+        const list = Array.isArray(data && data.inkgistOrigins) ? data.inkgistOrigins : [];
+        if (!list.includes(parsed.origin)) {
+          list.push(parsed.origin);
+          chrome.storage.local.set({ inkgistOrigins: list.slice(-20) });
+        }
+      });
+    } catch {}
+  });
+} catch {}
+
 // 1. 获取所有书签
 chrome.runtime.sendMessage({ action: 'GET_BROWSER_BOOKMARKS' }, (response) => {
   if (response && response.success) {

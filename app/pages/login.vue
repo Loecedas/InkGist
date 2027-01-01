@@ -117,8 +117,22 @@ const successMsg = ref('')
 
 const getTargetRedirectUrl = () => {
   const queryRedirect = route.query.redirect
-  if (typeof queryRedirect === 'string' && queryRedirect.startsWith('/')) {
-    return queryRedirect
+  if (
+    typeof queryRedirect === 'string' &&
+    queryRedirect.startsWith('/') &&
+    !queryRedirect.startsWith('//') &&
+    !queryRedirect.startsWith('/\\') &&
+    !queryRedirect.includes('\\') &&
+    !/[\u0000-\u001F\u007F]/.test(queryRedirect) &&
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(queryRedirect)
+  ) {
+    if (typeof window === 'undefined') return queryRedirect
+    try {
+      const resolved = new URL(queryRedirect, window.location.origin)
+      if (resolved.origin === window.location.origin) {
+        return resolved.pathname + resolved.search + resolved.hash
+      }
+    } catch {}
   }
   return '/'
 }
@@ -151,7 +165,7 @@ const handleSubmit = async () => {
 onMounted(async () => {
   await fetchCurrentUser()
   if (isLoggedIn.value) {
-    window.location.href = '/'
+    window.location.href = getTargetRedirectUrl()
   }
 })
 </script>

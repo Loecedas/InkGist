@@ -1,10 +1,10 @@
 import { join } from 'path'
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'fs'
-import { randomBytes, pbkdf2Sync, randomUUID, createHmac } from 'crypto'
+import { randomBytes, pbkdf2Sync, randomUUID, createHmac, timingSafeEqual } from 'crypto'
 import * as dns from 'dns/promises'
 import type { H3Event } from 'h3'
 import { getCookie } from 'h3'
-import { encryptField, decryptField, createBlindIndex } from './db-crypto.ts'
+import { encryptField, decryptField, createBlindIndex, getMasterSecret } from './db-crypto.ts'
 import { getSqliteDb } from './sqlite-db.ts'
 
 // =============================================================================
@@ -16,9 +16,9 @@ interface RateLimitRecord {
 
 const rateLimitStore = new Map<string, RateLimitRecord>()
 
-// 每 10 分钟自动清理过期的内存限流记录
+// 每 10 分钟自动清理过期的内存限流记录 (unref 避免阻止测试/CLI 进程退出)
 if (typeof setInterval !== 'undefined') {
-  setInterval(() => {
+  const cleanupTimer = setInterval(() => {
     const now = Date.now()
     for (const [key, record] of rateLimitStore.entries()) {
       record.timestamps = record.timestamps.filter(t => now - t < 10 * 60 * 1000)
@@ -27,6 +27,7 @@ if (typeof setInterval !== 'undefined') {
       }
     }
   }, 10 * 60 * 1000)
+  if (typeof (cleanupTimer as any).unref === 'function') (cleanupTimer as any).unref()
 }
 
 export function checkRateLimit(
@@ -56,12 +57,23 @@ export function checkRateLimit(
 
 export function getClientIp(event: H3Event): string {
   try {
+    // Cloudflare 边缘会覆盖该请求头，无法由客户端伪造
     const cfIp = event.node?.req?.headers?.['cf-connecting-ip'] || (event.headers?.get ? event.headers.get('cf-connecting-ip') : null)
-    if (typeof cfIp === 'string' && cfIp) return cfIp.trim()
-    const forwarded = event.node?.req?.headers?.['x-forwarded-for'] || (event.headers?.get ? event.headers.get('x-forwarded-for') : null)
-    if (typeof forwarded === 'string' && forwarded) {
-      return forwarded.split(',')[0].trim()
+    if (typeof cfIp === 'string' && cfIp.trim()) return cfIp.trim()
+
+    const trustProxy = typeof process !== 'undefined' && !!process.env && /^(1|true|yes)$/i.test(String(process.env.TRUST_PROXY || ''))
+    if (trustProxy) {
+      // 仅在明确声明处于可信反向代理后才信任转发头，并取最右侧（代理追加）的地址
+      const forwarded = event.node?.req?.headers?.['x-forwarded-for'] || (event.headers?.get ? event.headers.get('x-forwarded-for') : null)
+      if (typeof forwarded === 'string' && forwarded.trim()) {
+        const parts = forwarded.split(',').map(s => s.trim()).filter(Boolean)
+        if (parts.length > 0) return parts[parts.length - 1]
+      }
+      const realIp = event.node?.req?.headers?.['x-real-ip'] || (event.headers?.get ? event.headers.get('x-real-ip') : null)
+      if (typeof realIp === 'string' && realIp.trim()) return realIp.trim()
     }
+
+    // 默认使用 TCP 连接真实来源地址，避免客户端伪造 X-Forwarded-For 绕过限流
     return event.node?.req?.socket?.remoteAddress || '127.0.0.1'
   } catch {
     return '127.0.0.1'
@@ -216,9 +228,10 @@ export interface SessionRow {
   expires_at: number
 }
 
-// OWASP 推荐标准迭代次数 (100,000 次) 与向后兼容迭代次数 (1,000 次)
-export const OWASP_PBKDF2_ITERATIONS = 100000
+// OWASP 推荐 PBKDF2-HMAC-SHA512 迭代次数 (210,000 次) 与历史版本兼容迭代次数
+export const OWASP_PBKDF2_ITERATIONS = 210000
 export const LEGACY_PBKDF2_ITERATIONS = 1000
+const PREVIOUS_PBKDF2_ITERATIONS = 100000
 
 export const hashPassword = (password: string, salt?: string, iterations = OWASP_PBKDF2_ITERATIONS) => {
   const finalSalt = salt || randomBytes(16).toString('hex')
@@ -226,20 +239,42 @@ export const hashPassword = (password: string, salt?: string, iterations = OWASP
   return { hash, salt: finalSalt, iterations }
 }
 
+// 恒定时间比较十六进制哈希，避免时序侧信道
+const safeCompareHash = (a: string, b: string): boolean => {
+  try {
+    if (typeof a !== 'string' || typeof b !== 'string') return false
+    const bufA = Buffer.from(a, 'hex')
+    const bufB = Buffer.from(b, 'hex')
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false
+    return timingSafeEqual(bufA, bufB)
+  } catch {
+    return false
+  }
+}
+
 export const verifyPassword = (password: string, hash: string, salt: string): { valid: boolean; needsRehash?: boolean } => {
-  // 1. 优先使用 OWASP 100,000 次标准高强度迭代校验
-  const highHash = pbkdf2Sync(password, salt, OWASP_PBKDF2_ITERATIONS, 64, 'sha512').toString('hex')
-  if (highHash === hash) {
-    return { valid: true, needsRehash: false }
-  }
+  if (typeof password !== 'string' || !password || !hash || !salt) return { valid: false }
 
-  // 2. 向后兼容旧用户 1,000 次迭代校验 (若匹配成功则标记 needsRehash=true，触发平滑无感升级)
-  const legacyHash = pbkdf2Sync(password, salt, LEGACY_PBKDF2_ITERATIONS, 64, 'sha512').toString('hex')
-  if (legacyHash === hash) {
-    return { valid: true, needsRehash: true }
+  // 按当前标准 -> 历史 100,000 次 -> 更旧 1,000 次依次校验，匹配成功则标记 needsRehash 触发平滑升级
+  const candidates: Array<{ iterations: number; needsRehash: boolean }> = [
+    { iterations: OWASP_PBKDF2_ITERATIONS, needsRehash: false },
+    { iterations: PREVIOUS_PBKDF2_ITERATIONS, needsRehash: true },
+    { iterations: LEGACY_PBKDF2_ITERATIONS, needsRehash: true }
+  ]
+  for (const c of candidates) {
+    const computed = pbkdf2Sync(password, salt, c.iterations, 64, 'sha512').toString('hex')
+    if (safeCompareHash(computed, hash)) {
+      return { valid: true, needsRehash: c.needsRehash }
+    }
   }
-
   return { valid: false }
+}
+
+// 用于用户不存在时执行等量哈希计算，消除账号枚举的时序差异
+export const dummyPasswordVerify = (password: string): void => {
+  try {
+    pbkdf2Sync(String(password || ''), 'dummy_salt_for_timing_guard', OWASP_PBKDF2_ITERATIONS, 64, 'sha512')
+  } catch {}
 }
 
 // =============================================================================
@@ -278,7 +313,7 @@ export async function ensureD1Tables(d1: any): Promise<void> {
         await d1.batch([
           d1.prepare(`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL)`),
           d1.prepare(`CREATE TABLE IF NOT EXISTS folders (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL)`),
-          d1.prepare(`CREATE TABLE IF NOT EXISTS bookmarks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, icon TEXT DEFAULT 'bookmark', description TEXT DEFAULT '', summary TEXT DEFAULT '', tags TEXT DEFAULT '[]', folder TEXT, color TEXT DEFAULT '#0f172a', is_pinned INTEGER DEFAULT 0, is_favorite INTEGER DEFAULT 0, created_at TEXT NOT NULL)`),
+          d1.prepare(`CREATE TABLE IF NOT EXISTS bookmarks (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL, url_hash TEXT, icon TEXT DEFAULT 'bookmark', description TEXT DEFAULT '', summary TEXT DEFAULT '', tags TEXT DEFAULT '[]', folder TEXT, color TEXT DEFAULT '#0f172a', is_pinned INTEGER DEFAULT 0, is_favorite INTEGER DEFAULT 0, created_at TEXT NOT NULL)`),
           d1.prepare(`CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`),
           d1.prepare(`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`),
           d1.prepare(`CREATE INDEX IF NOT EXISTS idx_bookmarks_user ON bookmarks(user_id)`),
@@ -287,6 +322,13 @@ export async function ensureD1Tables(d1: any): Promise<void> {
           d1.prepare(`CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token)`),
           d1.prepare(`CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`)
         ])
+        // 兼容旧 D1 库：补齐 url_hash 列与索引
+        try {
+          await d1.prepare('ALTER TABLE bookmarks ADD COLUMN url_hash TEXT').run()
+        } catch {}
+        try {
+          await d1.prepare('CREATE INDEX IF NOT EXISTS idx_bookmarks_url_hash ON bookmarks(user_id, url_hash)').run()
+        } catch {}
       } catch (err) {
         d1InitPromise = null
       }
@@ -297,20 +339,24 @@ export async function ensureD1Tables(d1: any): Promise<void> {
 
 export const getAppSecret = (): string => {
   if (typeof process !== 'undefined' && process.env) {
-    if (process.env.APP_SECRET) return process.env.APP_SECRET
-    if (process.env.JWT_SECRET) return process.env.JWT_SECRET
-    if (process.env.AUTH_SECRET) return process.env.AUTH_SECRET
+    for (const key of ['APP_SECRET', 'JWT_SECRET', 'AUTH_SECRET'] as const) {
+      const val = process.env[key]
+      if (typeof val === 'string' && val.trim().length >= 16) return val.trim()
+    }
   }
-  return 'inkgist_auth_secure_key_2026_salt'
+  // 不再使用任何硬编码默认密钥：回退到持久化的随机主密钥 (与数据库加密密钥同源)
+  return getMasterSecret()
 }
 
 export const signToken = (payload: string): string => {
   return createHmac('sha256', getAppSecret()).update(payload).digest('hex')
 }
 
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000 // 30 天会话有效期
+
 export const createSession = async (userId: string, event?: H3Event): Promise<string> => {
   const nonce = randomBytes(16).toString('hex')
-  const expiresAt = Date.now() + 365 * 24 * 60 * 60 * 1000 // 365 天超长免登
+  const expiresAt = Date.now() + SESSION_TTL_MS
   const payload = `${nonce}.${userId}.${expiresAt}`
   const signature = signToken(payload)
   const token = `${payload}.${signature}`
@@ -339,55 +385,34 @@ export const destroySession = async (token: string, event?: H3Event): Promise<vo
 }
 
 export const getUserBySession = async (token: string, event?: H3Event): Promise<{ id: string; username: string; created_at: string } | null> => {
-  if (!token || typeof token !== 'string') return null
+  if (!token || typeof token !== 'string' || token.length > 512) return null
   const now = Date.now()
   const d1 = getD1Database(event)
 
-  // 1. 优先查数据库中的 Session 记录
+  // 仅信任数据库中有效且未过期的会话记录，确保登出/改密后旧 Token 立即失效
   if (d1) {
     await ensureD1Tables(d1)
     const session = await d1.prepare('SELECT * FROM sessions WHERE token = ?').bind(token).first()
-    if (session) {
-      if (session.expires_at < now) {
-        await destroySession(token, event)
-        return null
-      }
-      const user = await d1.prepare('SELECT id, username, created_at FROM users WHERE id = ?').bind(session.user_id).first()
-      if (!user) return null
-      return { id: String(user.id), username: String(user.username), created_at: String(user.created_at) }
+    if (!session) return null
+    if (Number(session.expires_at) < now) {
+      await destroySession(token, event)
+      return null
     }
-  } else {
-    const db = getSqliteDb()
-    const session = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token) as SessionRow | undefined
-    if (session) {
-      if (session.expires_at < now) {
-        await destroySession(token, event)
-        return null
-      }
-      const user = db.prepare('SELECT id, username, created_at FROM users WHERE id = ?').get(session.user_id) as UserRow | undefined
-      if (!user) return null
-      return { id: user.id, username: user.username, created_at: user.created_at }
-    }
+    const user = await d1.prepare('SELECT id, username, created_at FROM users WHERE id = ?').bind(session.user_id).first()
+    if (!user) return null
+    return { id: String(user.id), username: String(user.username), created_at: String(user.created_at) }
   }
 
-  // 2. 无状态签名兜底（即使会话被清空或冷启动，只要签名合法且未过期即可恢复免登态）
-  const parts = token.split('.')
-  if (parts.length === 4) {
-    const [nonce, userId, expiresAtStr, sig] = parts
-    const expiresAt = Number(expiresAtStr)
-    if (!isNaN(expiresAt) && expiresAt > now) {
-      const payload = `${nonce}.${userId}.${expiresAtStr}`
-      const expectedSig = signToken(payload)
-      if (sig === expectedSig) {
-        const user = await dbUsers.findById(userId, event)
-        if (user) {
-          return { id: user.id, username: user.username, created_at: user.created_at }
-        }
-      }
-    }
+  const db = getSqliteDb()
+  const session = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token) as SessionRow | undefined
+  if (!session) return null
+  if (Number(session.expires_at) < now) {
+    await destroySession(token, event)
+    return null
   }
-
-  return null
+  const user = db.prepare('SELECT id, username, created_at FROM users WHERE id = ?').get(session.user_id) as UserRow | undefined
+  if (!user) return null
+  return { id: user.id, username: user.username, created_at: user.created_at }
 }
 
 export function isRequestSecure(event: H3Event): boolean {
@@ -423,7 +448,7 @@ export function getAuthCookieOptions(event: H3Event, httpOnly = true) {
     sameSite: 'lax' as const,
     path: '/',
     secure,
-    maxAge: 365 * 24 * 60 * 60 // 365 天长效 Cookie
+    maxAge: Math.floor(SESSION_TTL_MS / 1000)
   }
 }
 
@@ -597,6 +622,18 @@ export const dbBookmarks = {
     const d1 = getD1Database(event)
     if (d1) {
       await ensureD1Tables(d1)
+      // 归属校验：禁止使用他人书签 ID 覆盖对方数据
+      let finalId = bm.id
+      const ownById = await d1.prepare('SELECT id FROM bookmarks WHERE id = ? AND user_id = ?').bind(bm.id, bm.user_id).first()
+      if (!ownById) {
+        const otherById = await d1.prepare('SELECT id FROM bookmarks WHERE id = ?').bind(bm.id).first()
+        const ownByUrl = await d1.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND url_hash = ?').bind(bm.user_id, urlHash).first()
+        if (otherById) {
+          finalId = ownByUrl?.id || ('bm_' + randomUUID())
+        } else if (ownByUrl?.id) {
+          finalId = ownByUrl.id
+        }
+      }
       await d1.prepare(`INSERT INTO bookmarks (id, user_id, title, url, url_hash, icon, description, summary, tags, folder, color, is_pinned, is_favorite, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
@@ -610,9 +647,10 @@ export const dbBookmarks = {
           folder = excluded.folder,
           color = excluded.color,
           is_pinned = excluded.is_pinned,
-          is_favorite = excluded.is_favorite`
+          is_favorite = excluded.is_favorite
+        WHERE bookmarks.user_id = excluded.user_id`
       ).bind(
-        bm.id,
+        finalId,
         bm.user_id,
         encTitle,
         encUrl,
@@ -631,8 +669,17 @@ export const dbBookmarks = {
     }
 
     const db = getSqliteDb()
-    const existing = db.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND (id = ? OR url_hash = ?)').get(bm.user_id, bm.id, urlHash) as any
-    const finalId = existing?.id || bm.id
+    let finalId = bm.id
+    const ownById = db.prepare('SELECT id FROM bookmarks WHERE id = ? AND user_id = ?').get(bm.id, bm.user_id) as any
+    if (!ownById) {
+      const otherById = db.prepare('SELECT id FROM bookmarks WHERE id = ?').get(bm.id) as any
+      const ownByUrl = db.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND url_hash = ?').get(bm.user_id, urlHash) as any
+      if (otherById) {
+        finalId = ownByUrl?.id || ('bm_' + randomUUID())
+      } else if (ownByUrl?.id) {
+        finalId = ownByUrl.id
+      }
+    }
     db.prepare(`
       INSERT INTO bookmarks (id, user_id, title, url, url_hash, icon, description, summary, tags, folder, color, is_pinned, is_favorite, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -670,9 +717,18 @@ export const dbBookmarks = {
     const d1 = getD1Database(event)
     if (d1) {
       await ensureD1Tables(d1)
-      const stmts = bms.map(bm => {
+      const stmts: any[] = []
+      for (const bm of bms) {
         const urlHash = createBlindIndex(bm.url)
-        return d1.prepare(`INSERT INTO bookmarks (id, user_id, title, url, url_hash, icon, description, summary, tags, folder, color, is_pinned, is_favorite, created_at)
+        let finalId = bm.id
+        const ownById = await d1.prepare('SELECT id FROM bookmarks WHERE id = ? AND user_id = ?').bind(bm.id, userId).first()
+        if (!ownById) {
+          const otherById = await d1.prepare('SELECT id FROM bookmarks WHERE id = ?').bind(bm.id).first()
+          const ownByUrl = await d1.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND url_hash = ?').bind(userId, urlHash).first()
+          if (otherById) finalId = ownByUrl?.id || ('bm_' + randomUUID())
+          else if (ownByUrl?.id) finalId = ownByUrl.id
+        }
+        stmts.push(d1.prepare(`INSERT INTO bookmarks (id, user_id, title, url, url_hash, icon, description, summary, tags, folder, color, is_pinned, is_favorite, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
@@ -685,9 +741,10 @@ export const dbBookmarks = {
             folder = excluded.folder,
             color = excluded.color,
             is_pinned = excluded.is_pinned,
-            is_favorite = excluded.is_favorite`
+            is_favorite = excluded.is_favorite
+          WHERE bookmarks.user_id = excluded.user_id`
         ).bind(
-          bm.id,
+          finalId,
           userId,
           encryptField(bm.title),
           encryptField(bm.url),
@@ -701,8 +758,8 @@ export const dbBookmarks = {
           bm.is_pinned ? 1 : 0,
           bm.is_favorite ? 1 : 0,
           bm.created_at || new Date().toISOString()
-        )
-      })
+        ))
+      }
       for (let i = 0; i < stmts.length; i += 50) {
         await d1.batch(stmts.slice(i, i + 50))
       }
@@ -726,14 +783,22 @@ export const dbBookmarks = {
         is_pinned = excluded.is_pinned,
         is_favorite = excluded.is_favorite
     `)
-    const findExistingStmt = db.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND (id = ? OR url_hash = ?)')
+    const findExistingStmt = db.prepare('SELECT id FROM bookmarks WHERE user_id = ? AND url_hash = ?')
+    const findByIdStmt = db.prepare('SELECT id, user_id FROM bookmarks WHERE id = ?')
 
     db.exec('BEGIN TRANSACTION')
     try {
       for (const bm of bms) {
         const urlHash = createBlindIndex(bm.url)
-        const existing = findExistingStmt.get(userId, bm.id, urlHash) as any
-        const finalId = existing?.id || bm.id
+        let finalId = bm.id
+        const byId = findByIdStmt.get(bm.id) as any
+        const ownByUrl = findExistingStmt.get(userId, urlHash) as any
+        if (byId && byId.user_id !== userId) {
+          // ID 属于其他用户，绝不覆盖
+          finalId = ownByUrl?.id || ('bm_' + randomUUID())
+        } else if (!byId && ownByUrl?.id) {
+          finalId = ownByUrl.id
+        }
         upsertStmt.run(
           finalId,
           userId,
@@ -1019,9 +1084,16 @@ export const dbFolders = {
     }
   },
   reorder: async (folderNames: string[], userId: string, event?: H3Event): Promise<void> => {
+    if (!Array.isArray(folderNames)) return
+    const sanitizedNames = folderNames
+      .filter(n => typeof n === 'string')
+      .map(n => n.trim().slice(0, 200))
+      .filter(Boolean)
+      .slice(0, 500)
+
     const completeNames: string[] = []
     const seen = new Set<string>()
-    for (const name of folderNames) {
+    for (const name of sanitizedNames) {
       if (name.includes('/')) {
         const parts = name.split('/')
         let cur = ''
@@ -1056,9 +1128,8 @@ export const dbFolders = {
         const createdAt = row?.created_at || now
         stmts.push(d1.prepare('INSERT INTO folders (id, user_id, name, created_at) VALUES (?, ?, ?, ?)').bind(id, userId, encryptField(name), createdAt))
       }
-      for (let i = 0; i < stmts.length; i += 50) {
-        await d1.batch(stmts.slice(i, i + 50))
-      }
+      // D1 batch 在单个事务中执行，保证重排原子性
+      await d1.batch(stmts)
       return
     }
 
@@ -1084,32 +1155,51 @@ export const dbFolders = {
 // =============================================================================
 // 2. SSRF 安全检测与 DNS 重绑定深度防御引擎
 // =============================================================================
-export function isPrivateOrRestrictedIp(ip: string): boolean {
-  const cleanIp = ip.replace(/^::ffff:/i, '').trim()
+export function isPrivateOrRestrictedIp(ipRaw: string): boolean {
+  if (!ipRaw) return true
+  let ip = String(ipRaw).trim()
+  // 去除 IPv6 方括号与 zone id
+  if (ip.startsWith('[') && ip.endsWith(']')) ip = ip.slice(1, -1)
+  ip = ip.split('%')[0].trim()
+  const lower = ip.toLowerCase()
+
+  // IPv4 映射的 IPv6 地址 (::ffff:127.0.0.1 或 ::ffff:7f00:1)
+  if (lower.startsWith('::ffff:')) {
+    const tail = lower.slice(7)
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(tail)) return isPrivateOrRestrictedIp(tail)
+    if (/^[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(tail)) {
+      const [hi, lo] = tail.split(':').map(h => parseInt(h, 16))
+      const a = (hi >> 8) & 255, b = hi & 255, c = (lo >> 8) & 255, d = lo & 255
+      return isPrivateOrRestrictedIp(`${a}.${b}.${c}.${d}`)
+    }
+  }
 
   // IPv4 严格范围校验
-  const parts = cleanIp.split('.').map(Number)
-  if (parts.length === 4 && parts.every(p => !isNaN(p) && p >= 0 && p <= 255)) {
-    const [a, b] = parts
-    // 0.0.0.0
-    if (a === 0) return true
-    // 127.0.0.0/8 (环回地址)
-    if (a === 127) return true
-    // 10.0.0.0/8 (私有 A 类)
-    if (a === 10) return true
-    // 172.16.0.0/12 (私有 B 类 172.16.0.0 ~ 172.31.255.255)
-    if (a === 172 && b >= 16 && b <= 31) return true
-    // 192.168.0.0/16 (私有 C 类)
-    if (a === 192 && b === 168) return true
-    // 169.254.0.0/16 (链路本地 / 云实例元数据服务 169.254.169.254)
-    if (a === 169 && b === 254) return true
+  const parts = lower.split('.')
+  if (parts.length === 4 && parts.every(p => /^\d+$/.test(p) && Number(p) >= 0 && Number(p) <= 255)) {
+    const [a, b, c] = parts.map(Number)
+    if (a === 0) return true                              // 0.0.0.0/8
+    if (a === 10) return true                             // 10.0.0.0/8
+    if (a === 127) return true                            // 127.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true     // 100.64.0.0/10 CGNAT
+    if (a === 169 && b === 254) return true               // 169.254.0.0/16 链路本地/云元数据
+    if (a === 172 && b >= 16 && b <= 31) return true      // 172.16.0.0/12
+    if (a === 192 && b === 168) return true               // 192.168.0.0/16
+    if (a === 192 && b === 0 && c === 0) return true      // 192.0.0.0/24
+    if (a === 192 && b === 0 && c === 2) return true      // 文档网段
+    if (a === 198 && (b === 18 || b === 19)) return true  // 198.18.0.0/15
+    if (a === 198 && b === 51 && c === 100) return true
+    if (a === 203 && b === 0 && c === 113) return true
+    if (a >= 224) return true                             // 组播/保留
+    return false
   }
 
   // IPv6 严格范围校验
-  const lower = cleanIp.toLowerCase()
-  if (lower === '::1' || lower === '0:0:0:0:0:0:0:1' || lower === '::') return true
-  // Link-Local (fe80::/10)
-  if (lower.startsWith('fe80:')) return true
+  if (lower === '::' || lower === '::1' || lower === '0:0:0:0:0:0:0:0' || lower === '0:0:0:0:0:0:0:1') return true
+  if (/^f[cd][0-9a-f]{0,2}:/.test(lower)) return true     // fc00::/7 唯一本地地址
+  if (/^fe[89ab][0-9a-f]?:/.test(lower)) return true      // fe80::/10 链路本地
+  if (/^ff[0-9a-f]{0,2}:/.test(lower)) return true        // 组播
+  if (lower.startsWith('64:ff9b:')) return true           // NAT64 可能映射内网
 
   return false
 }
@@ -1135,10 +1225,18 @@ export async function validateAndNormalizeTargetUrl(rawUrl: string): Promise<{ v
     return { valid: false, cleanUrl, hostname: '', error: '安全拦截：仅支持 HTTP 与 HTTPS 协议' }
   }
 
-  const hostname = parsed.hostname.toLowerCase()
+  // URL.hostname 对 IPv6 返回带方括号形式，这里统一去除以便正确校验
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
 
   // 1. 静态格式与特殊字符过滤
-  if (/^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1)$/i.test(hostname) || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+  if (
+    !hostname ||
+    /^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1|::)$/i.test(hostname) ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.localhost') ||
+    hostname === 'metadata.google.internal'
+  ) {
     return { valid: false, cleanUrl, hostname, error: '安全拦截：禁止访问本地回环与本地内网地址' }
   }
 
@@ -1164,10 +1262,69 @@ export async function validateAndNormalizeTargetUrl(rawUrl: string): Promise<{ v
       }
     }
   } catch (dnsErr: any) {
-    // 若在边缘隔离环境无原生 DNS 解析能力，保持降级容错
+    // 若在边缘隔离环境无原生 DNS 解析能力，保持降级容错 (实际请求时仍会再次校验)
   }
 
   return { valid: true, cleanUrl, hostname }
+}
+
+// 抓取前实时 DNS 校验，拦截解析到内网的主机名
+async function assertPublicHostname(hostname: string): Promise<void> {
+  if (isPrivateOrRestrictedIp(hostname)) {
+    throw new Error('安全拦截：禁止访问私有内网或受限 IP 地址')
+  }
+  try {
+    if (dns && typeof dns.lookup === 'function') {
+      const addresses = await dns.lookup(hostname, { all: true })
+      if (addresses && addresses.length > 0) {
+        for (const addr of addresses) {
+          if (isPrivateOrRestrictedIp(addr.address)) {
+            throw new Error(`安全拦截：域名解析到内网或受限 IP (${addr.address})`)
+          }
+        }
+      }
+    }
+  } catch (err: any) {
+    if (err?.message?.startsWith('安全拦截')) throw err
+    throw new Error('无法解析目标域名')
+  }
+}
+
+/**
+ * 安全抓取：手动跟随重定向，每一跳都重新做协议/主机/DNS 校验，杜绝重定向 SSRF
+ */
+export async function safeFetch(
+  rawUrl: string,
+  init: RequestInit = {},
+  options: { maxRedirects?: number } = {}
+): Promise<Response> {
+  const maxRedirects = options.maxRedirects ?? 5
+  let currentUrl = rawUrl
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const check = await validateAndNormalizeTargetUrl(currentUrl)
+    if (!check.valid) {
+      throw new Error(check.error || '安全拦截：目标地址不被允许')
+    }
+    await assertPublicHostname(check.hostname)
+
+    const res = await fetch(check.cleanUrl, { ...init, redirect: 'manual' })
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      if (!location) return res
+      if (hop === maxRedirects) throw new Error('重定向次数过多')
+      try {
+        currentUrl = new URL(location, check.cleanUrl).href
+      } catch {
+        throw new Error('目标网站返回了非法的重定向地址')
+      }
+      continue
+    }
+    return res
+  }
+
+  throw new Error('重定向次数过多')
 }
 
 // =============================================================================
@@ -1259,9 +1416,8 @@ async function fetchWithNativeExtractor(url: string) {
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), 8000) // 8秒熔断
   try {
-    const response = await fetch(url, {
+    const response = await safeFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',

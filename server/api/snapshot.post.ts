@@ -1,5 +1,16 @@
 import { defineEventHandler, readBody, createError } from 'h3'
-import { validateAndNormalizeTargetUrl, checkRateLimit, getClientIp } from '../utils'
+import { validateAndNormalizeTargetUrl, checkRateLimit, getClientIp, getAuthenticatedUser, safeFetch } from '../utils'
+
+const MAX_CLIENT_HTML_SIZE = 5 * 1024 * 1024
+
+function escapeHtmlAttr(value: any): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
 
 /**
  * 转换相对 URL 为绝对 URL
@@ -102,8 +113,13 @@ function preparePixelPerfectSnapshotHtml(rawHtml: string, baseUrl: string): { fu
 
 export default defineEventHandler(async (event) => {
   try {
+    const user = await getAuthenticatedUser(event)
+    if (!user) {
+      throw createError({ statusCode: 401, statusMessage: '未登录或登录态已失效' })
+    }
+
     const clientIp = getClientIp(event)
-    const rateCheck = checkRateLimit(`snap_${clientIp}`, 30, 60 * 1000)
+    const rateCheck = checkRateLimit(`snap_${user.id}_${clientIp}`, 30, 60 * 1000)
     if (!rateCheck.allowed) {
       throw createError({
         statusCode: 429,
@@ -113,6 +129,12 @@ export default defineEventHandler(async (event) => {
 
     const body = await readBody(event).catch(() => ({}))
     const { url, clientHtml, title: customTitle } = body || {}
+
+    if (clientHtml !== undefined && clientHtml !== null) {
+      if (typeof clientHtml !== 'string' || clientHtml.length > MAX_CLIENT_HTML_SIZE) {
+        throw createError({ statusCode: 413, statusMessage: '客户端提交的 HTML 体积超过安全上限' })
+      }
+    }
 
     if (!url || typeof url !== 'string' || !url.trim()) {
       throw createError({
@@ -143,7 +165,7 @@ export default defineEventHandler(async (event) => {
       if (/\/t\/(?:[^\/]+\/)?\d+/.test(cleanUrl)) {
         try {
           const jsonEndpoint = cleanUrl.replace(/\/$/, '') + '.json'
-          const jsonRes = await fetch(jsonEndpoint, {
+          const jsonRes = await safeFetch(jsonEndpoint, {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
             }
@@ -155,19 +177,20 @@ export default defineEventHandler(async (event) => {
               pageTitle = topicData.title
               description = (topicData.post_stream.posts[0]?.cooked || '').replace(/<[^>]+>/g, ' ').slice(0, 200).trim()
               
+              const safeOriginUrl = escapeHtmlAttr(originUrl)
               const postsHtml = topicData.post_stream.posts.map((post: any) => {
                 let avatar = post.avatar_template ? post.avatar_template.replace('{size}', '48') : ''
                 if (avatar && !avatar.startsWith('http')) avatar = originUrl + avatar
                 return `
                   <article style="padding: 20px 0; border-bottom: 1px solid #e2e8f0; display: flex; gap: 16px;">
                     <div style="flex-shrink: 0;">
-                      <img src="${avatar}" alt="${post.username}" style="width: 44px; height: 44px; border-radius: 50%;">
+                      <img src="${escapeHtmlAttr(avatar)}" alt="${escapeHtmlAttr(post.username)}" style="width: 44px; height: 44px; border-radius: 50%;">
                     </div>
                     <div style="flex: 1; min-width: 0;">
                       <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px;">
-                        <strong style="color: #0f172a;">${post.name || post.username}</strong>
-                        <span style="color: #64748b;">@${post.username}</span>
-                        <span style="color: #94a3b8; margin-left: auto;">#${post.post_number} · ${post.created_at ? post.created_at.slice(0, 10) : ''}</span>
+                        <strong style="color: #0f172a;">${escapeHtmlAttr(post.name || post.username)}</strong>
+                        <span style="color: #64748b;">@${escapeHtmlAttr(post.username)}</span>
+                        <span style="color: #94a3b8; margin-left: auto;">#${escapeHtmlAttr(post.post_number)} · ${escapeHtmlAttr(post.created_at ? post.created_at.slice(0, 10) : '')}</span>
                       </div>
                       <div style="font-size: 15px; line-height: 1.7; color: #1e293b;">
                         ${post.cooked}
@@ -183,8 +206,8 @@ export default defineEventHandler(async (event) => {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <base href="${originUrl}" target="_blank">
-  <title>${pageTitle}</title>
+  <base href="${safeOriginUrl}" target="_blank">
+  <title>${escapeHtmlAttr(pageTitle)}</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; max-width: 900px; margin: 0 auto; padding: 24px 20px; color: #0f172a; background: #fff; }
     h1.topic-title { font-size: 24px; font-weight: 700; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 2px solid #0f172a; line-height: 1.4; }
@@ -196,7 +219,7 @@ export default defineEventHandler(async (event) => {
   </style>
 </head>
 <body>
-  <h1 class="topic-title">${pageTitle}</h1>
+  <h1 class="topic-title">${escapeHtmlAttr(pageTitle)}</h1>
   <div class="posts-list">
     ${postsHtml}
   </div>
@@ -216,9 +239,8 @@ export default defineEventHandler(async (event) => {
         const MAX_BYTES = 10 * 1024 * 1024 // 10MB 最大抓取上限
 
         try {
-          const response = await fetch(cleanUrl, {
+          const response = await safeFetch(cleanUrl, {
             signal: controller.signal,
-            redirect: 'follow',
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
               'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',

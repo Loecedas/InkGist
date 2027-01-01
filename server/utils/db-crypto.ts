@@ -24,14 +24,19 @@ const getDataDir = (): string => {
 // 主密钥生成与持久化保存机制 (确保重启不丢失解密密钥)
 let cachedVaultKey: Buffer | null = null
 let cachedBlindKey: Buffer | null = null
+let cachedMasterSecret: string | null = null
+let hasWarnedEphemeralKey = false
 
 export const getMasterSecret = (): string => {
+  if (cachedMasterSecret) return cachedMasterSecret
   if (typeof process !== 'undefined' && process.env) {
-    if (process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim()) {
-      return process.env.ENCRYPTION_KEY.trim()
+    if (process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.trim().length >= 16) {
+      cachedMasterSecret = process.env.ENCRYPTION_KEY.trim()
+      return cachedMasterSecret
     }
-    if (process.env.APP_SECRET && process.env.APP_SECRET.trim()) {
-      return process.env.APP_SECRET.trim()
+    if (process.env.APP_SECRET && process.env.APP_SECRET.trim().length >= 16) {
+      cachedMasterSecret = process.env.APP_SECRET.trim()
+      return cachedMasterSecret
     }
   }
   const dataDir = getDataDir()
@@ -39,7 +44,10 @@ export const getMasterSecret = (): string => {
   try {
     if (existsSync(secretFile)) {
       const saved = readFileSync(secretFile, 'utf-8').trim()
-      if (saved && saved.length >= 32) return saved
+      if (saved && saved.length >= 32) {
+        cachedMasterSecret = saved
+        return saved
+      }
     }
   } catch {}
 
@@ -47,7 +55,15 @@ export const getMasterSecret = (): string => {
   const newSecret = randomBytes(32).toString('hex')
   try {
     writeFileSync(secretFile, newSecret, { encoding: 'utf-8', mode: 0o600 })
-  } catch {}
+  } catch (err) {
+    // 无法写入持久化存储 (例如 Cloudflare Workers 无文件系统) 时只能使用进程内临时密钥
+    // 必须通过环境变量 ENCRYPTION_KEY / APP_SECRET 配置固定主密钥，否则冷启动后历史密文将无法解密
+    if (!hasWarnedEphemeralKey) {
+      hasWarnedEphemeralKey = true
+      console.warn('[Security] 无法持久化主密钥，当前使用临时内存密钥；请配置 ENCRYPTION_KEY 或 APP_SECRET 环境变量！')
+    }
+  }
+  cachedMasterSecret = newSecret
   return newSecret
 }
 

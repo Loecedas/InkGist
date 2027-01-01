@@ -11,12 +11,12 @@
   "permissions": [
     "bookmarks",
     "activeTab",
-    "scripting",
     "storage",
     "tabs"
   ],
   "host_permissions": [
-    "<all_urls>"
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "background": {
     "service_worker": "background.js"

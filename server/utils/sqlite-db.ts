@@ -1,9 +1,23 @@
-import { DatabaseSync } from 'node:sqlite'
 import { join } from 'path'
 import { existsSync, mkdirSync, readFileSync, renameSync } from 'fs'
 import { encryptField, createBlindIndex } from './db-crypto.ts'
 
-let dbInstance: DatabaseSync | null = null
+// 使用 createRequire 延迟加载 node:sqlite，避免在 Cloudflare Workers (D1 模式) 启动时加载不支持的模块
+import { createRequire } from 'node:module'
+
+let dbInstance: any = null
+
+const getDatabaseSyncCtor = (): any => {
+  const globalProcess: any = typeof process !== 'undefined' ? process : null
+  if (globalProcess && typeof globalProcess.getBuiltinModule === 'function') {
+    try {
+      const mod = globalProcess.getBuiltinModule('node:sqlite')
+      if (mod?.DatabaseSync) return mod.DatabaseSync
+    } catch {}
+  }
+  const requireFn = createRequire(import.meta.url)
+  return requireFn('node:sqlite').DatabaseSync
+}
 
 const getDataDir = (): string => {
   let dir = ''
@@ -23,12 +37,13 @@ const getDataDir = (): string => {
   return dir
 }
 
-export const getSqliteDb = (): DatabaseSync => {
+export const getSqliteDb = (): any => {
   if (dbInstance) return dbInstance
 
   const dataDir = getDataDir()
   const dbPath = join(dataDir, 'inkgist.db')
 
+  const DatabaseSync = getDatabaseSyncCtor()
   const db = new DatabaseSync(dbPath)
   // 开启高性能 WAL (Write-Ahead Logging) 模式与标准同步
   try {
@@ -99,7 +114,7 @@ export const getSqliteDb = (): DatabaseSync => {
 /**
  * 历史 JSON 平滑自动迁移：读取旧明文 JSON 文件，执行 AES-256-GCM 全字段加密入库，并将原文件安全备份重命名
  */
-function migrateJsonFilesToSqlite(db: DatabaseSync, dataDir: string) {
+function migrateJsonFilesToSqlite(db: any, dataDir: string) {
   try {
     const usersFile = join(dataDir, 'users.json')
     const foldersFile = join(dataDir, 'folders.json')

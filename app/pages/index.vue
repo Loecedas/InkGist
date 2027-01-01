@@ -1223,6 +1223,8 @@ const formatMdToHtml = (textSource: string) => {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 
   text = text.replace(/^#\s+(.+)$/gm, '<h2 class="md-main-title">$1</h2>')
   text = text.replace(/^###\s+(.+)$/gm, '<h3 class="md-section-title">$1</h3>')

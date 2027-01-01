@@ -406,9 +406,10 @@ const checkExtensionAndFetch = () => {
 
   isLoadingBookmarks.value = true
 
-  // 发送活跃探活与书签请求
-  window.postMessage({ type: 'INKGIST_CHECK_EXTENSION', timestamp: Date.now() }, '*')
-  window.postMessage({ type: 'INKGIST_REQ_BROWSER_BOOKMARKS', timestamp: Date.now() }, '*')
+  // 发送活跃探活与书签请求 (限定同源目标)
+  const targetOrigin = window.location.origin
+  window.postMessage({ type: 'INKGIST_CHECK_EXTENSION', timestamp: Date.now() }, targetOrigin)
+  window.postMessage({ type: 'INKGIST_REQ_BROWSER_BOOKMARKS', timestamp: Date.now() }, targetOrigin)
 
   // 350ms 超时探活：若插件未响应（如已被禁用或删除），自动置为未安装状态并显示安装界面
   setTimeout(() => {
@@ -422,10 +423,13 @@ const checkExtensionAndFetch = () => {
 const requestBookmarksFromExtension = () => {
   if (importSource.value === 'html') return
   isLoadingBookmarks.value = true
-  window.postMessage({ type: 'INKGIST_REQ_BROWSER_BOOKMARKS', timestamp: Date.now() }, '*')
+  window.postMessage({ type: 'INKGIST_REQ_BROWSER_BOOKMARKS', timestamp: Date.now() }, window.location.origin)
 }
 
 const handleWindowMessage = (event: MessageEvent) => {
+  // 严格校验消息来源：必须来自当前窗口同源页面，防止第三方页面伪造扩展响应
+  if (event.source !== window) return
+  if (event.origin !== window.location.origin) return
   if (!event.data) return
 
   if (event.data.type === 'INKGIST_EXTENSION_PONG') {

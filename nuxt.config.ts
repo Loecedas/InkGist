@@ -22,6 +22,18 @@ export default defineNuxtConfig({
   nitro: {
     preset: process.env.NITRO_PRESET || 'cloudflare_module'
   },
+  routeRules: {
+    '/**': {
+      headers: {
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'SAMEORIGIN',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+        'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
+        'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+        'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http: https:; font-src 'self' data: http: https:; media-src 'self' data: blob: http: https:; connect-src 'self' http: https:; frame-src 'self' about: blob:; object-src 'none'; base-uri 'self' http: https:; form-action 'self'; frame-ancestors 'self'"
+      }
+    }
+  },
   srcDir: 'app',
   runtimeConfig: {
     // 智谱 AI
